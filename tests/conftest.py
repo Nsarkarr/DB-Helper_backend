@@ -1,0 +1,7 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# Make ``app`` importable when pytest runs from the project root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

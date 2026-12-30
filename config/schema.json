@@ -1,0 +1,380 @@
+{
+  "default_dataset": "demo",
+  "datasets": {
+    "demo": {
+      "description": "Demo sales, customer, product, order, and staff data for a B2B office-supplies company.",
+      "schema": "public",
+      "tables": {
+        "regions": {
+          "description": "Sales regions used for reporting.",
+          "label": "Regions",
+          "columns": {
+            "id": {
+              "description": "Region identifier.",
+              "label": "Region ID"
+            },
+            "name": {
+              "description": "Human-readable region name.",
+              "label": "Region",
+              "sample_values": [
+                "North",
+                "South",
+                "East",
+                "West"
+              ]
+            },
+            "code": {
+              "description": "Short region code.",
+              "label": "Region Code",
+              "sample_values": [
+                "N",
+                "S",
+                "E",
+                "W"
+              ]
+            }
+          }
+        },
+        "customers": {
+          "description": "Customer accounts, one row per customer.",
+          "label": "Customers",
+          "columns": {
+            "id": {
+              "description": "Customer identifier.",
+              "label": "Customer ID"
+            },
+            "name": {
+              "description": "Customer display name.",
+              "label": "Customer"
+            },
+            "email": {
+              "description": "Contact email address.",
+              "label": "Email",
+              "sensitive": true
+            },
+            "region_id": {
+              "description": "Region the customer belongs to.",
+              "label": "Region ID"
+            },
+            "segment": {
+              "description": "Commercial segment: SMB, Mid-Market, or Enterprise.",
+              "label": "Segment",
+              "sample_values": [
+                "SMB",
+                "Mid-Market",
+                "Enterprise"
+              ]
+            },
+            "created_at": {
+              "description": "Date the customer account was created.",
+              "label": "Customer Since"
+            }
+          }
+        },
+        "products": {
+          "description": "Product catalogue with list prices.",
+          "label": "Products",
+          "columns": {
+            "id": {
+              "description": "Product identifier.",
+              "label": "Product ID"
+            },
+            "name": {
+              "description": "Product name.",
+              "label": "Product"
+            },
+            "category": {
+              "description": "Product category.",
+              "label": "Category",
+              "sample_values": [
+                "Furniture",
+                "Electronics",
+                "Stationery",
+                "Kitchen",
+                "Lighting"
+              ]
+            },
+            "unit_price": {
+              "description": "List price in USD.",
+              "label": "Unit Price",
+              "format": "currency"
+            },
+            "active": {
+              "description": "Whether the product is currently sold.",
+              "label": "Active"
+            }
+          }
+        },
+        "orders": {
+          "description": "Customer orders, one row per order.",
+          "label": "Orders",
+          "columns": {
+            "id": {
+              "description": "Order identifier.",
+              "label": "Order ID"
+            },
+            "customer_id": {
+              "description": "Customer who placed the order.",
+              "label": "Customer ID"
+            },
+            "order_date": {
+              "description": "Date the order was placed.",
+              "label": "Order Date"
+            },
+            "status": {
+              "description": "Order lifecycle status.",
+              "label": "Status",
+              "sample_values": [
+                "completed",
+                "pending",
+                "cancelled"
+              ]
+            },
+            "channel": {
+              "description": "Sales channel used for the order.",
+              "label": "Channel",
+              "sample_values": [
+                "online",
+                "store",
+                "partner"
+              ]
+            },
+            "total_amount": {
+              "description": "Order total in USD after discount.",
+              "label": "Order Total",
+              "format": "currency"
+            },
+            "discount_pct": {
+              "description": "Discount percentage applied to the order.",
+              "label": "Discount %",
+              "format": "percentage"
+            }
+          }
+        },
+        "order_items": {
+          "description": "Individual line items belonging to an order.",
+          "label": "Order Items",
+          "columns": {
+            "id": {
+              "description": "Line item identifier.",
+              "label": "Line Item ID"
+            },
+            "order_id": {
+              "description": "Order this line belongs to.",
+              "label": "Order ID"
+            },
+            "product_id": {
+              "description": "Product purchased on this line.",
+              "label": "Product ID"
+            },
+            "quantity": {
+              "description": "Number of units purchased.",
+              "label": "Quantity",
+              "format": "number"
+            },
+            "unit_price": {
+              "description": "Price per unit at purchase time.",
+              "label": "Unit Price",
+              "format": "currency"
+            },
+            "line_total": {
+              "description": "Quantity multiplied by unit price.",
+              "label": "Line Total",
+              "format": "currency"
+            }
+          }
+        },
+        "employees": {
+          "description": "Internal staff directory. Salary and SSN are sensitive.",
+          "label": "Employees",
+          "columns": {
+            "id": {
+              "description": "Employee identifier.",
+              "label": "Employee ID"
+            },
+            "name": {
+              "description": "Employee name.",
+              "label": "Employee"
+            },
+            "role": {
+              "description": "Job title.",
+              "label": "Role",
+              "sample_values": [
+                "Account Executive",
+                "Sales Manager",
+                "Support Specialist",
+                "Analyst"
+              ]
+            },
+            "region_id": {
+              "description": "Region the employee works in.",
+              "label": "Region ID"
+            },
+            "salary": {
+              "description": "Annual salary in USD. Sensitive.",
+              "label": "Salary",
+              "format": "currency",
+              "sensitive": true
+            },
+            "ssn": {
+              "description": "Social security number. Sensitive.",
+              "label": "SSN",
+              "sensitive": true
+            },
+            "hired_at": {
+              "description": "Hire date.",
+              "label": "Hire Date"
+            }
+          }
+        }
+      }
+    },
+    "program_matching": {
+      "description": "Program master/source matching results from Excel compare runs.",
+      "schema": "matching",
+      "tables": {
+        "runs": {
+          "description": "One row per Excel matching run (master file + source file).",
+          "label": "Matching Runs",
+          "columns": {
+            "run_id": {
+              "description": "Stable run code such as 2026-11-refresh.",
+              "label": "Run ID"
+            },
+            "run_code": {
+              "description": "Stable run code such as 2026-11-refresh.",
+              "label": "Run Code"
+            },
+            "started_at": {
+              "description": "When the run started.",
+              "label": "Started At"
+            },
+            "completed_at": {
+              "description": "When the run completed.",
+              "label": "Completed At"
+            },
+            "master_file": {
+              "description": "Master Excel file name.",
+              "label": "Master File"
+            },
+            "source_file": {
+              "description": "Source Excel file name.",
+              "label": "Source File"
+            },
+            "status": {
+              "description": "One of: completed, running, failed.",
+              "label": "Status"
+            },
+            "is_current": {
+              "description": "True for the latest completed run.",
+              "label": "Is Current"
+            },
+            "notes": {
+              "description": "Optional human notes.",
+              "label": "Notes"
+            }
+          }
+        },
+        "master_programs": {
+          "description": "Programs from the master Excel file, one row per program per run.",
+          "label": "Master Programs",
+          "columns": {
+            "run_id": {
+              "description": "Matching run identifier.",
+              "label": "Run ID"
+            },
+            "program_id": {
+              "description": "Program identifier from the master file.",
+              "label": "Program ID"
+            },
+            "program_name": {
+              "description": "Short program name or code.",
+              "label": "Program Name"
+            },
+            "program_title": {
+              "description": "Human-readable program title.",
+              "label": "Program Title"
+            },
+            "program_type": {
+              "description": "Program type such as Batch or Online.",
+              "label": "Program Type"
+            },
+            "language": {
+              "description": "Implementation language such as COBOL, RPG, Java, or JCL.",
+              "label": "Language"
+            }
+          }
+        },
+        "source_programs": {
+          "description": "Programs from the source Excel file, one row per program per run.",
+          "label": "Source Programs",
+          "columns": {
+            "run_id": {
+              "description": "Matching run identifier.",
+              "label": "Run ID"
+            },
+            "program_id": {
+              "description": "Program identifier from the source file.",
+              "label": "Program ID"
+            },
+            "program_name": {
+              "description": "Short program name or code.",
+              "label": "Program Name"
+            },
+            "program_title": {
+              "description": "Human-readable program title.",
+              "label": "Program Title"
+            },
+            "program_type": {
+              "description": "Program type such as Batch or Online.",
+              "label": "Program Type"
+            },
+            "language": {
+              "description": "Implementation language such as COBOL, RPG, Java, or JCL.",
+              "label": "Language"
+            }
+          }
+        },
+        "match_results": {
+          "description": "Candidate master/source program pairs with similarity scores.",
+          "label": "Match Results",
+          "columns": {
+            "run_id": {
+              "description": "Matching run identifier.",
+              "label": "Run ID"
+            },
+            "master_program_id": {
+              "description": "Matched master program; null when the source program has no match.",
+              "label": "Master Program ID"
+            },
+            "source_program_id": {
+              "description": "Source program being matched.",
+              "label": "Source Program ID"
+            },
+            "match_percentage": {
+              "description": "Similarity score from 0 to 100; higher is closer. Null when unmatched.",
+              "label": "Match %",
+              "format": "percentage"
+            },
+            "match_status": {
+              "description": "matched (>=95), review (80-94.99), or unmatched (no candidate).",
+              "label": "Match Status"
+            },
+            "match_method": {
+              "description": "Matching algorithm or manual review.",
+              "label": "Match Method"
+            },
+            "reviewed": {
+              "description": "Whether a human reviewed this pair.",
+              "label": "Reviewed"
+            }
+          }
+        }
+      }
+    },
+    "smart_city": {
+      "description": "Smart city data",
+      "schema": "public"
+    }
+  }
+}

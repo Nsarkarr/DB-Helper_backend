@@ -1,7 +1,13 @@
--- Natural Language to SQL demo database
+-- Natural Language to SQL demo database (the DATA database)
 -- Run as a database owner (e.g. the postgres superuser) against the ttq_demo DB.
 -- The service connects as ttq_readonly, which only has SELECT on the allowlisted
 -- tables. The internal_notes and api_keys tables must remain invisible.
+--
+-- Separate the application database when deploying for real:
+--   createdb ttq_app
+--   # in backend/.env: APP_DATABASE_URL=postgresql://.../ttq_app
+-- The service creates ttq_app.users / ttq_app.hidden_columns there on start.
+-- Migrate an existing single-DB deployment with scripts/migrate_app_data.sql.
 --
 -- Two datasets are created:
 --   public.*    -- the sales demo (default dataset)

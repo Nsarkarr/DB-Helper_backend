@@ -42,7 +42,14 @@ class Settings(BaseSettings):
     request_timeout_seconds: int = 120
 
     # ----------------------------------------------------------------- database
+    # Data database: the user data the LLM queries (introspection, reads,
+    # admin writes). The admin UI can override this at runtime — see
+    # RuntimeConfigStore. This is the ONLY database the UI configures.
     database_url: str = "postgresql://ttq_readonly:ttq_readonly@localhost:5432/ttq_demo"
+    # Application database: Querywise's own tables (users, hidden-column
+    # restrictions). Fixed at deployment time via .env; never editable in
+    # the UI. When empty, the data database is used as a single-DB fallback.
+    app_database_url: str = ""
     db_pool_min_size: int = 1
     db_pool_max_size: int = 10
     db_connect_timeout_seconds: int = 5
@@ -53,6 +60,29 @@ class Settings(BaseSettings):
     schema_config_path: str = "config/schema.json"
     schema_max_tables_in_prompt: int = 12
     schema_include_sample_values: bool = True
+    # When true (default), datasets are auto-discovered from the connected
+    # DATA database: one dataset per eligible schema, created live after an
+    # admin connects a new database. schema.json then only supplies optional
+    # labels/descriptions/sensitivity overlays matched by schema+table name.
+    dynamic_datasets: bool = True
+
+    # ------------------------------------------------------- auth / admin UI
+    # Runtime config persisted by the admin UI (database URL override, JWT
+    # secret). Relative to the backend/ directory unless absolute.
+    app_config_path: str = "config/app_config.json"
+    # JWT signing secret. Leave empty to use (and persist) a generated one in
+    # the runtime config file above.
+    jwt_secret: str = ""
+    jwt_expiry_seconds: int = 28_800
+    # First-run bootstrap account, seeded into the connected database only
+    # when its user table is empty. Change the password after first login.
+    bootstrap_admin_username: str = "admin"
+    bootstrap_admin_password: str = "admin123"
+    # Schema that holds the application tables (users). Never exposed to NL.
+    app_schema_name: str = "ttq_app"
+    # Allow administrators to ask write questions in the chat. Normal users
+    # and API keys are always read-only regardless of this setting.
+    admin_write_enabled: bool = True
 
     # ---------------------------------------------------------------------- llm
     llm_provider: Literal["ollama", "openai", "mock"] = "ollama"
@@ -123,6 +153,10 @@ class Settings(BaseSettings):
     @property
     def schema_config_file(self) -> Path:
         return _resolve(self.schema_config_path)
+
+    @property
+    def app_config_file(self) -> Path:
+        return _resolve(self.app_config_path)
 
     @property
     def audit_log_file(self) -> Path:

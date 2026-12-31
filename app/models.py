@@ -215,3 +215,113 @@ class RefreshResponse(BaseModel):
     status: Literal["ok"] = "ok"
     datasets: list[str]
     refreshed_at: datetime
+
+
+# --------------------------------------------------------------------------
+# Auth / admin API models
+# --------------------------------------------------------------------------
+
+Role = Literal["admin", "user"]
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(description="Login username.")
+    password: str = Field(description="Login password.")
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    username: str
+    role: Role
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    role: Role
+    is_active: bool = True
+    created_at: Any = None
+    updated_at: Any = None
+
+
+class UsersResponse(BaseModel):
+    users: list[UserOut]
+
+
+class UserCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=6, max_length=256)
+    role: Role = "user"
+
+
+class UserUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: str | None = Field(default=None, min_length=6, max_length=256)
+    role: Role | None = None
+    is_active: bool | None = None
+
+
+class AdminConfigResponse(BaseModel):
+    database_url_masked: str
+    database_url_source: Literal["ui", "env"] = "env"
+    admin_write_enabled: bool = True
+    app_database_url_masked: str | None = None
+    app_database_source: Literal["env", "shared"] = "env"
+
+
+class TestDatabaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    database_url: str = Field(min_length=1, description="PostgreSQL connection URL to probe.")
+
+
+class DiscoveredSchema(BaseModel):
+    schema_name: str
+    table_count: int
+    dataset_id: str
+    already_active: bool = False
+
+
+class TestDatabaseResponse(BaseModel):
+    ok: bool
+    detail: str
+    database_name: str | None = None
+    schemas: list[DiscoveredSchema] = Field(default_factory=list)
+
+
+class UpdateDatabaseUrlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    database_url: str = Field(min_length=1, description="New PostgreSQL connection URL.")
+
+
+class UpdateDatabaseUrlResponse(BaseModel):
+    database_url_masked: str
+    reconnected: bool = True
+    datasets_refreshed: list[str] = Field(default_factory=list)
+    discovered_schemas: list[DiscoveredSchema] = Field(default_factory=list)
+
+
+class HiddenColumnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset: str = Field(min_length=1, max_length=64)
+    table_name: str = Field(min_length=1, max_length=128)
+    column_name: str = Field(min_length=1, max_length=128)
+
+
+class HiddenColumnOut(BaseModel):
+    dataset: str
+    table_name: str
+    column_name: str
+
+
+class HiddenColumnsResponse(BaseModel):
+    items: list[HiddenColumnOut]

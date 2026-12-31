@@ -11,7 +11,8 @@ from typing import Any
 from .audit import AuditLogger
 from .auth import AuthContext
 from .config import Settings
-from .db import Database, ExecutionResult
+from .database import DatabaseManager
+from .db import Database, ExecutionResult, serialize_value
 from .display import (
     DisplayColumn,
     build_display_columns,
@@ -100,6 +101,7 @@ class QueryService:
         evaluator: Evaluator,
         sessions: SessionStore,
         audit: AuditLogger,
+        database_manager: DatabaseManager | None = None,
     ) -> None:
         self.settings = settings
         self.database = database
@@ -109,6 +111,7 @@ class QueryService:
         self.evaluator = evaluator
         self.sessions = sessions
         self.audit = audit
+        self.database_manager = database_manager or database.manager
 
     async def process(
         self, request: QueryRequest, auth: AuthContext, request_id: str
@@ -182,6 +185,8 @@ class QueryService:
             total_ms=total_ms,
             model=result.model,
             error_code=response.error.code if response.error else "",
+            operation=result.extra_audit.get("operation", "read"),
+            actor_role=getattr(auth, "role", "user"),
         )
         return response, result.http_status
 
@@ -205,7 +210,10 @@ class QueryService:
             )
 
         dataset_id = request.dataset or self.schema_manager.config.default_dataset
-        if request.dataset and request.dataset not in self.schema_manager.config.datasets:
+        # Validate against the LIVE snapshots so dynamically discovered
+        # datasets (from an admin-connected database) resolve without any
+        # schema.json edit. Static schema.json ids are snapshots too.
+        if dataset_id not in self.schema_manager._snapshots:
             raise UnknownDatasetError(
                 f"Unknown dataset {request.dataset}",
                 public_message="The requested dataset is not configured.",
@@ -220,7 +228,16 @@ class QueryService:
             allowed_columns={name.lower() for name in snapshot.allowed_column_names()},
             sensitive_columns={name.lower() for name in snapshot.sensitive_columns()},
         )
-        guardrails = Guardrails(context, row_cap)
+        # Only a logged-in administrator (never an API key) with the feature
+        # enabled may reach the write path; everyone else stays read-only
+        # in both the prompt and the guardrails.
+        allow_writes = bool(auth.is_admin and self.settings.admin_write_enabled)
+        guardrails = Guardrails(
+            context,
+            row_cap,
+            allow_writes=allow_writes,
+            app_schema_name=self.settings.app_schema_name,
+        )
 
         candidates: list[Candidate] = []
         feedback: str | None = None
@@ -234,9 +251,24 @@ class QueryService:
                 snapshot=snapshot,
                 history=history,
                 feedback=feedback,
+                allow_writes=allow_writes,
             )
 
             if generated.refusal:
+                # An administrator was explicitly told writes are permitted,
+                # so a refusal here means the model ignored the write
+                # policy. Retry once with a pointed reminder before
+                # presenting the refusal as final.
+                if allow_writes and evaluation_attempt + 1 < max_evaluation_attempts:
+                    feedback = (
+                        "WRITES ARE PERMITTED for this administrator. Your previous "
+                        "response refused or produced no write statement. For this "
+                        "request, produce exactly one guarded INSERT, UPDATE, or "
+                        "DELETE against one allowlisted table (with the required "
+                        "WHERE clause for UPDATE/DELETE and RETURNING *), or a "
+                        "SELECT if that better answers the question."
+                    )
+                    continue
                 message = generated.refusal or (
                     "This service only answers read-only questions about the available data."
                 )
@@ -272,6 +304,23 @@ class QueryService:
 
             decision = guardrails.validate(generated.sql, generated.params)
             if not decision.allowed:
+                # The model sometimes emits slightly malformed SQL (e.g. an
+                # UPDATE with a misplaced clause). Give it one correction
+                # round with the guardrail reason before blocking, keeping
+                # the same role rules — this never weakens enforcement.
+                if evaluation_attempt + 1 < max_evaluation_attempts and decision.rule in {
+                    "invalid_sql",
+                    "write_requires_where",
+                    "write_operation",
+                    "column_not_allowed",
+                    "table_not_allowed",
+                }:
+                    feedback = (
+                        f"Your previous SQL was rejected by the guardrails ({decision.rule}): "
+                        f"{decision.message} Produce one corrected statement that fixes "
+                        "exactly this problem, keeping the user's intent."
+                    )
+                    continue
                 if candidates:
                     break
                 result = self._blocked_result(
@@ -289,6 +338,25 @@ class QueryService:
                 result.guardrail_rule = decision.rule
                 return result
 
+            # Administrator writes skip evaluation and correction-retry
+            # loops: a guarded write executes exactly once, as generated,
+            # and the RETURNING rows are reported back to the admin.
+            if decision.operation != "read":
+                return await self._write_result(
+                    question=question,
+                    snapshot=snapshot,
+                    history=history,
+                    generated=generated,
+                    decision=decision,
+                    guardrails=guardrails,
+                    request_id=request_id,
+                    session_id=session_id,
+                    dataset_id=dataset_id,
+                    started=started,
+                    response_format=request.format,
+                    include_sql=request.include_sql,
+                )
+
             execution, generated, decision = await self._execute_with_correction(
                 question=question,
                 snapshot=snapshot,
@@ -296,6 +364,7 @@ class QueryService:
                 generated=generated,
                 decision=decision,
                 guardrails=guardrails,
+                allow_writes=allow_writes,
             )
 
             display, dropped = build_display_columns(
@@ -456,6 +525,7 @@ class QueryService:
         generated: GeneratedSql,
         decision: GuardrailDecision,
         guardrails: Guardrails,
+        allow_writes: bool = False,
     ) -> tuple[ExecutionResult, GeneratedSql, GuardrailDecision]:
         corrections = 0
         while True:
@@ -478,6 +548,7 @@ class QueryService:
                     error_message=str(exc),
                     snapshot=snapshot,
                     history=history,
+                    allow_writes=allow_writes,
                 )
                 if not corrected.sql or corrected.clarification or corrected.refusal:
                     raise exc
@@ -486,6 +557,123 @@ class QueryService:
                     raise GuardrailViolation(corrected_decision.rule, corrected_decision.message)
                 generated = corrected
                 decision = corrected_decision
+
+    async def _write_result(
+        self,
+        *,
+        question: str,
+        snapshot: DatasetSnapshot,
+        history: list[str],
+        generated: GeneratedSql,
+        decision: GuardrailDecision,
+        guardrails: Guardrails,
+        request_id: str,
+        session_id: str,
+        dataset_id: str,
+        started: float,
+        response_format: str,
+        include_sql: bool,
+    ) -> ProcessResult:
+        """Execute one guarded administrator write exactly once.
+
+        The statement already passed :class:`Guardrails` (allowlisted table,
+        no sensitive/hidden columns, explicit INSERT columns, mandatory
+        WHERE for UPDATE/DELETE, bound parameters). It runs through the
+        pool in autocommit as a single atomic statement; ``RETURNING *``
+        rows come back as the response data.
+        """
+        operation = decision.operation
+        table = decision.write_table or ""
+        logger.info("Administrator %s on table %s", operation, table)
+        try:
+            rows = await self.database_manager.execute_raw(
+                decision.executed_sql or "",
+                generated.params,
+                timeout_ms=min(
+                    self.settings.query_timeout_ms,
+                    self.settings.db_statement_timeout_ms,
+                ),
+            )
+        except QueryExecutionError as exc:
+            # Surface the database refusal without a correction retry — a
+            # write that failed once must never be silently re-executed.
+            response = QueryResponse(
+                status="error",
+                request_id=request_id,
+                session_id=session_id,
+                question=question,
+                answer_summary=f"The {operation} could not be completed.",
+                error=ErrorInfo(
+                    code="query_failed",
+                    message=str(exc.public_message),
+                    retryable=False,
+                ),
+                metadata=self._metadata(
+                    request_id=request_id,
+                    dataset=dataset_id,
+                    response_format=response_format,
+                    started=started,
+                    generated=generated,
+                    decision=decision,
+                ),
+            )
+            return ProcessResult(
+                response=response,
+                http_status=exc.http_status,
+                question=question,
+                dataset=dataset_id,
+                generated_sql=generated.sql or "",
+                guardrail_decision="allowed",
+                model=generated.model,
+                session_id=session_id,
+                extra_audit={"operation": operation},
+            )
+
+        data = [
+            {str(k): _serialize_write_value(v) for k, v in row.items()} for row in rows
+        ]
+        affected = len(data)
+        if operation == "insert":
+            summary = f"Inserted {affected} row into {table}."
+        elif operation == "update":
+            summary = f"Updated {affected} row(s) in {table}."
+        else:
+            summary = f"Deleted {affected} row(s) from {table}."
+        display, _dropped = _write_display(snapshot, table, rows)
+        response = QueryResponse(
+            status="success",
+            request_id=request_id,
+            session_id=session_id,
+            question=question,
+            answer_summary=summary,
+            data=data,
+            columns=[column.public() for column in display],
+            row_count=affected,
+            truncated=False,
+            evaluation=None,
+            sql=generated.sql if include_sql else None,
+            metadata=self._metadata(
+                request_id=request_id,
+                dataset=dataset_id,
+                response_format=response_format,
+                started=started,
+                generated=generated,
+                decision=decision,
+            ),
+        )
+        return ProcessResult(
+            response=response,
+            http_status=200,
+            question=question,
+            dataset=dataset_id,
+            generated_sql=generated.sql or "",
+            guardrail_decision="allowed",
+            model=generated.model,
+            row_count=affected,
+            execution_ms=None,
+            session_id=session_id,
+            extra_audit={"operation": operation},
+        )
 
     async def _apply_consistency_check(
         self,
@@ -703,6 +891,47 @@ class QueryService:
             guardrail_decision="error",
             session_id=session_id,
         )
+
+
+def _serialize_write_value(value: Any) -> Any:
+    return serialize_value(value)
+
+
+def _write_display(
+    snapshot: DatasetSnapshot, table_name: str, rows: list[dict[str, Any]]
+) -> tuple[list[DisplayColumn], list[int]]:
+    """Build display columns for RETURNING rows of an admin write.
+
+    Sensitive/hidden columns are dropped so a write response can never leak
+    a protected field back through ``RETURNING *``.
+    """
+    table = snapshot.tables.get(table_name)
+    if table is None:
+        table = snapshot.tables.get(table_name.lower())
+    if table is None:
+        return [], []
+    keys: list[str] = []
+    for row in rows:
+        for key in row:
+            lowered = str(key).lower()
+            if lowered not in keys and lowered not in snapshot.sensitive_columns():
+                keys.append(lowered)
+    display: list[DisplayColumn] = []
+    for index, key in enumerate(keys):
+        meta = table.columns.get(key)
+        display.append(
+            DisplayColumn(
+                name=key,
+                source_name=key,
+                label=(meta.label if meta else key.replace("_", " ").title()),
+                type=(meta.data_type if meta else "text"),
+                format=(meta.format if meta else "text"),
+                nullable=(meta.nullable if meta else True),
+                sensitive=False,
+                index=index,
+            )
+        )
+    return display, []
 
 
 def _without_sensitive(result: ExecutionResult, dropped_indexes: list[int]) -> ExecutionResult:

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import date
 
-SQL_SYSTEM_PROMPT = """You are a PostgreSQL analytics query planner inside a read-only service.
+SQL_SYSTEM_PROMPT = """You are a PostgreSQL query planner inside a guarded service.
 
 TASK
-Convert the user's question into exactly ONE read-only PostgreSQL SELECT statement.
+Convert the user's question into exactly ONE PostgreSQL statement: a read-only SELECT, or — only when the WRITE POLICY section below explicitly says writes ARE permitted for this user — a single INSERT, UPDATE, or DELETE against one allowlisted table. When the WRITE POLICY says writes are NOT permitted, never generate write SQL.
 
 OUTPUT FORMAT
 Return a single JSON object and nothing else. Use one of these shapes:
@@ -35,9 +35,10 @@ Return a single JSON object and nothing else. Use one of these shapes:
 
 HARD RULES
 - Always use only the tables and columns listed in SCHEMA. Never invent tables or columns.
+- ALWAYS qualify every table name with its schema exactly as shown in SCHEMA (for example `"public"."orders"` or `"matching"."runs"`), in SELECT, INSERT, UPDATE, and DELETE alike. Never write a bare table name.
 - Join tables only through the exact foreign-key pairs listed under RELATIONSHIPS. Do not guess joins on unrelated columns.
 - Never reference or select protected columns. They are deliberately absent from SCHEMA.
-- Only SELECT queries, or WITH clauses that end in SELECT. Never INSERT, UPDATE, DELETE, MERGE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, COPY, SET, CALL, VACUUM, or multiple statements separated by semicolons.
+- Only SELECT queries, or WITH clauses that end in SELECT — plus, when the WRITE POLICY below says writes are permitted for this user, a single INSERT, UPDATE, or DELETE. Never MERGE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, COPY, SET, CALL, VACUUM, or multiple statements separated by semicolons.
 - Do not use SELECT INTO, FOR UPDATE, or row-locking clauses.
 - Do not use functions that read files, run programs, sleep, or access the network.
 - Use a single SELECT statement. No trailing semicolon is needed.
@@ -66,6 +67,9 @@ RELATIVE DATE POLICY
 - "last N days" (for example, "last 30 days") = a rolling window: >= CURRENT_DATE - INTERVAL 'N days'.
 - "yesterday" = CURRENT_DATE - 1; "today" = CURRENT_DATE.
 - Prefer half-open ranges (< the next boundary) over <= the last day so date columns at the boundary are handled correctly.
+
+WRITE POLICY
+__WRITE_POLICY__
 
 DATABASE CONTEXT
 Dataset: __DATASET__
@@ -109,6 +113,25 @@ Return only the summary text, no preamble and no markdown.
 """
 
 
+READ_ONLY_POLICY = (
+    "*** WRITES ARE NOT PERMITTED FOR THIS USER *** "
+    "This user is a read-only viewer. Produce ONLY SELECT queries. "
+    "INSERT, UPDATE, and DELETE are forbidden for this user in all cases. "
+    "If the question asks to insert, update, delete, or otherwise change data, "
+    "return a refusal. Never generate write SQL in this mode."
+)
+
+ADMIN_WRITE_POLICY = """*** WRITES ARE PERMITTED FOR THIS USER (ADMINISTRATOR) ***
+For this administrator, generating write SQL is allowed and expected when the question asks to add, change, or remove data:
+- INSERT: name the target columns explicitly (INSERT INTO "schema"."t" (a, b) VALUES (...)), reference only that one table, and end with RETURNING * so the affected row is shown. Always schema-qualify the table.
+- UPDATE syntax is exactly: UPDATE "<schema>"."<table>" SET <column> = <value> WHERE <column> = <value> RETURNING *
+  Example: UPDATE "public"."cities" SET state = 'CA' WHERE city_name = 'Verifyville' RETURNING *
+  Write UPDATE in this single-line shape only, always schema-qualifying the table. Never add FROM, JOIN, or subqueries to an UPDATE.
+- DELETE syntax is exactly: DELETE FROM "<schema>"."<table>" WHERE <column> = <value> RETURNING *
+- Never reference protected columns (they are absent from SCHEMA), never touch more than one table, never DROP/ALTER/TRUNCATE, and never combine a write with additional statements.
+Do NOT refuse write requests from this user; produce the single guarded write statement instead. Refusals are only for requests that are unsafe or outside the schema."""
+
+
 def build_sql_system_prompt(
     *,
     dataset: str,
@@ -116,14 +139,17 @@ def build_sql_system_prompt(
     schema_text: str,
     dataset_description: str = "",
     current_date: date | None = None,
+    allow_writes: bool = False,
 ) -> str:
     current = current_date or date.today()
     description = f"Dataset description: {dataset_description}" if dataset_description else ""
+    write_policy = ADMIN_WRITE_POLICY if allow_writes else READ_ONLY_POLICY
     return (
         SQL_SYSTEM_PROMPT.replace("__DATASET_DESCRIPTION__", description)
         .replace("__DATASET__", dataset)
         .replace("__SCHEMA_NAME__", schema_name)
         .replace("__CURRENT_DATE__", current.isoformat())
+        .replace("__WRITE_POLICY__", write_policy)
         .replace("__SCHEMA__", schema_text)
         .strip()
     )

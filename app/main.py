@@ -14,10 +14,12 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from .admin import _seed_bootstrap, build_admin_router
 from .audit import AuditLogger
-from .auth import AuthContext, require_auth
+from .auth import AuthContext, require_admin, require_auth
 from .callbacks import send_callback, validate_callback_url
 from .config import Settings, get_settings
+from .database import DatabaseManager
 from .db import Database
 from .errors import ServiceError
 from .evaluator import Evaluator
@@ -34,6 +36,7 @@ from .models import (
     ResponseMetadata,
     SchemaResponse,
 )
+from .runtime_config import RuntimeConfigStore
 from .schema import SchemaManager
 from .service import QueryService
 from .sessions import SessionStore
@@ -47,11 +50,14 @@ guardrails, a read-only database transaction, result evaluation, and a
 consistent JSON response contract.
 
 ### Authentication
-Send an API key as either:
+Log in with `POST /v1/auth/login` (username/password) to receive a JWT, then
+send it as `Authorization: Bearer <token>`. Legacy API keys still work as:
 - `Authorization: Bearer <key>`
 - `X-API-Key: <key>`
 
-All `/v1/*` endpoints require authentication. `/health` is public.
+API keys are always read-only "user" identities. Only an administrator login
+can reach `/v1/admin/*` or ask write questions (INSERT/UPDATE/DELETE) in
+chat. All `/v1/*` endpoints require authentication. `/health` is public.
 
 ### Status values
 | status | meaning |
@@ -75,7 +81,9 @@ def create_app(
     settings = settings or get_settings()
     configure_logging(settings)
 
-    database = database_override or Database(settings)
+    runtime_config = RuntimeConfigStore(settings)
+    database_manager = DatabaseManager(settings, runtime_config)
+    database = database_override or Database(settings, manager=database_manager)
     llm = llm_override or build_llm(settings)
     schema_manager = SchemaManager(settings, database)
     sessions = SessionStore(settings)
@@ -91,11 +99,18 @@ def create_app(
         evaluator=evaluator,
         sessions=sessions,
         audit=audit,
+        database_manager=database_manager,
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        await database.connect()
+        await database_manager.connect()
+        await database_manager.ensure_app_schema()
+        await _seed_bootstrap(admin_manager=database_manager, settings=settings)
+        try:
+            await database._load_type_map()
+        except Exception:  # noqa: BLE001 - health() retries lazily
+            logger.debug("Type map not loaded at startup", exc_info=True)
         try:
             await schema_manager.refresh_all()
             logger.info(
@@ -111,8 +126,7 @@ def create_app(
         finally:
             await schema_manager.stop_refresh_loop()
             await llm.close()
-            if database._pool is not None and not database._pool.closed:
-                await database.pool.close()
+            await database_manager.close()
 
     app = FastAPI(
         title=settings.app_name,
@@ -127,15 +141,25 @@ def create_app(
             {"name": "Schema", "description": "Inspect the allowlisted schema."},
             {"name": "Health", "description": "Service, database and model health."},
             {"name": "Session", "description": "Conversation context management."},
+            {"name": "Admin", "description": "Login, users, database and field-restriction configuration."},
         ],
     )
     app.state.settings = settings
     app.state.database = database
+    app.state.database_manager = database_manager
+    app.state.runtime_config = runtime_config
     app.state.llm = llm
     app.state.schema_manager = schema_manager
     app.state.sessions = sessions
     app.state.audit = audit
     app.state.service = service
+    app.include_router(
+        build_admin_router(
+            database_manager=database_manager,
+            schema_manager=schema_manager,
+            runtime_config=runtime_config,
+        )
+    )
 
     if settings.cors_origin_list:
         app.add_middleware(
@@ -273,7 +297,7 @@ def create_app(
         tags=["Schema"],
         summary="Refresh schema snapshots on demand",
     )
-    async def refresh_schema(auth: AuthContext = Depends(require_auth)) -> RefreshResponse:
+    async def refresh_schema(auth: AuthContext = Depends(require_admin)) -> RefreshResponse:
         snapshots = await schema_manager.refresh_all()
         return RefreshResponse(
             datasets=sorted(snapshots),

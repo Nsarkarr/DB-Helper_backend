@@ -105,6 +105,8 @@ class GuardrailDecision:
     referenced_tables: list[str] = field(default_factory=list)
     referenced_columns: list[str] = field(default_factory=list)
     placeholders: list[str] = field(default_factory=list)
+    operation: str = "read"  # read | insert | update | delete
+    write_table: str | None = None
 
 
 @dataclass
@@ -116,11 +118,27 @@ class GuardrailContext:
 
 
 class Guardrails:
-    """Code-enforced rules. The LLM prompt is never the only line of defence."""
+    """Code-enforced rules. The LLM prompt is never the only line of defence.
 
-    def __init__(self, context: GuardrailContext, max_rows: int) -> None:
+    Read queries run for every authenticated identity. Write statements
+    (single INSERT/UPDATE/DELETE against an allowlisted table) are only
+    permitted when ``allow_writes`` is set — the service layer passes it
+    exclusively for administrator logins. Normal users and API keys can
+    therefore never reach the write path here or in the database layer.
+    """
+
+    def __init__(
+        self,
+        context: GuardrailContext,
+        max_rows: int,
+        *,
+        allow_writes: bool = False,
+        app_schema_name: str = "ttq_app",
+    ) -> None:
         self.context = context
         self.max_rows = max_rows
+        self.allow_writes = allow_writes
+        self.app_schema_name = (app_schema_name or "ttq_app").lower()
 
     def validate(self, sql: str, params: dict[str, Any] | None = None) -> GuardrailDecision:
         params = params or {}
@@ -138,6 +156,21 @@ class Guardrails:
         if not decision.allowed:
             logger.info("Guardrail blocked SQL: rule=%s", decision.rule)
         return decision
+
+    # -------------------------------------------------------------- statements
+    def _statement_operation(self, expression: Any) -> tuple[str, Any | None]:
+        """Classify the top-level statement.
+
+        Returns ``(operation, write_target_node)`` where the target node is
+        the ``exp.Table`` a write acts on (``None`` for reads).
+        """
+        if isinstance(expression, exp.Insert):
+            return "insert", expression.this
+        if isinstance(expression, exp.Update):
+            return "update", expression.this
+        if isinstance(expression, exp.Delete):
+            return "delete", expression.this
+        return "read", None
 
     def _validate(self, sql: str, params: dict[str, Any]) -> GuardrailDecision:
         if not sql or not sql.strip():
@@ -162,10 +195,22 @@ class Guardrails:
         if isinstance(expression, exp.Subquery):
             expression = expression.this
 
-        if not isinstance(expression, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
+        operation, write_target = self._statement_operation(expression)
+        is_write = operation != "read"
+
+        if not is_write and not isinstance(
+            expression, (exp.Select, exp.Union, exp.Intersect, exp.Except)
+        ):
             raise GuardrailViolation(
                 "not_select", "Only read-only SELECT statements are allowed."
             )
+        if is_write and not self.allow_writes:
+            raise GuardrailViolation(
+                "not_select",
+                "Only read-only SELECT statements are allowed.",
+            )
+        if is_write:
+            self._validate_write_shape(expression, operation, write_target)
 
         # Report the specific rule for SELECT INTO and locking reads before the
         # generic dangerous-node walk, so clients get actionable rule names.
@@ -191,14 +236,29 @@ class Guardrails:
 
         # Defence in depth: reject every non-query node anywhere in the tree,
         # including inside CTEs such as WITH x AS (DELETE ... RETURNING *).
+        # The single write node at the root of an admin write is the one
+        # permitted exception; writes nested anywhere else stay blocked.
+        root_node = next((n for n in expression.walk() if n is not None), None)
         for node in expression.walk():
             if node is None:
+                continue
+            if is_write and node is root_node:
                 continue
             node_name = type(node).__name__
             if node_name in _DANGEROUS_NODE_NAMES:
                 raise GuardrailViolation(
                     "write_operation", "Only read-only SELECT statements are allowed."
                 )
+
+        # Writes may only ever touch allowlisted application tables — never
+        # the ttq_app bookkeeping schema, whatever the allowlist says.
+        if is_write:
+            for target in expression.find_all(exp.Table):
+                if (target.db or "").lower() == self.app_schema_name:
+                    raise GuardrailViolation(
+                        "table_not_allowed",
+                        "The query references a table that is not available.",
+                    )
 
         cte_names = {
             cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE) if cte.alias_or_name
@@ -233,6 +293,23 @@ class Guardrails:
                 )
             if name not in referenced_tables:
                 referenced_tables.append(name)
+
+        # INSERT target columns live in a Schema node's Identifier list and
+        # do not appear as exp.Column, so check them explicitly first.
+        if isinstance(expression, exp.Insert) and isinstance(expression.this, exp.Schema):
+            for ident in expression.this.args.get("expressions") or []:
+                col_name = (getattr(ident, "name", "") or "").lower()
+                if not col_name:
+                    continue
+                if col_name in self.context.sensitive_columns:
+                    raise GuardrailViolation(
+                        "sensitive_column", "The query references a protected field."
+                    )
+                if col_name not in self.context.allowed_columns:
+                    raise GuardrailViolation(
+                        "column_not_allowed",
+                        "The query references a field that is not available.",
+                    )
 
         referenced_columns: list[str] = []
         for column in expression.find_all(exp.Column):
@@ -289,10 +366,15 @@ class Guardrails:
                 raise GuardrailViolation("parameter_too_long", "A parameter value is too long.")
 
         executed_sql = expression.sql(dialect="postgres")
-        wrapped_sql = (
-            f'SELECT * FROM ({executed_sql}) AS "__ttq_limited" '
-            f"LIMIT {self.max_rows + 1}"
-        )
+        # Read queries keep the bounded wrapper; writes are executed exactly
+        # as generated (they are single, allowlisted, parameter-bound
+        # statements and carry their own RETURNING row when present).
+        wrapped_sql = executed_sql
+        if not is_write:
+            wrapped_sql = (
+                f'SELECT * FROM ({executed_sql}) AS "__ttq_limited" '
+                f"LIMIT {self.max_rows + 1}"
+            )
 
         return GuardrailDecision(
             allowed=True,
@@ -303,4 +385,65 @@ class Guardrails:
             referenced_tables=referenced_tables,
             referenced_columns=referenced_columns,
             placeholders=placeholders,
+            operation=operation,
+            write_table=referenced_tables[0] if is_write and referenced_tables else None,
         )
+
+    # ------------------------------------------------------------ write shape
+    def _validate_write_shape(
+        self, expression: Any, operation: str, write_target: Any
+    ) -> None:
+        """Restrict admin writes to one allowlisted table and one statement.
+
+        INSERT must name explicit columns (no ``INSERT ... SELECT`` from
+        other tables). UPDATE/DELETE must carry a WHERE clause so a stray
+        generation cannot rewrite or wipe a whole table.
+        """
+        tables = [t for t in expression.find_all(exp.Table)]
+        named = [t for t in tables if (t.name or "").lower()]
+        if not named:
+            raise GuardrailViolation(
+                "table_not_allowed", "The query references a table that is not available."
+            )
+        if operation == "insert":
+            # sqlglot wraps the INSERT target in a Schema node:
+            # Schema(this=Table, expressions=[Identifier, ...]) when the
+            # column list is present.
+            target_table: Any = None
+            target_columns: list[str] = []
+            if isinstance(write_target, exp.Schema):
+                target_table = write_target.this
+                target_columns = [
+                    c.name for c in (write_target.args.get("expressions") or [])
+                ]
+            elif isinstance(write_target, exp.Table):
+                target_table = write_target
+            if target_table is not None and not target_columns:
+                raise GuardrailViolation(
+                    "write_columns_required",
+                    "INSERT statements must list the target columns explicitly.",
+                )
+            if any(True for _ in expression.find_all(exp.Select)):
+                raise GuardrailViolation(
+                    "write_operation",
+                    "INSERT statements must use VALUES, not a SELECT.",
+                )
+            target_name = (
+                (target_table.name or "").lower()
+                if isinstance(target_table, exp.Table)
+                else ""
+            )
+            for extra in named:
+                if (extra.name or "").lower() != target_name:
+                    # A second, different table (e.g. INSERT ... SELECT FROM)
+                    # is not allowed in an admin write.
+                    raise GuardrailViolation(
+                        "write_operation",
+                        "A write may reference only its target table.",
+                    )
+        if operation in {"update", "delete"}:
+            if expression.args.get("where") is None:
+                raise GuardrailViolation(
+                    "write_requires_where",
+                    "UPDATE and DELETE statements must include a WHERE clause.",
+                )

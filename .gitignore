@@ -13,3 +13,14 @@ build/
 # Logs and caches
 *.log
 .eslintcache
+
+# Runtime config written by the admin UI (contains the DB password + JWT secret)
+config/app_config.json
+
+# Python cache
+__pycache__/
+
+
+# pyc files
+.pyc
+*.pyc

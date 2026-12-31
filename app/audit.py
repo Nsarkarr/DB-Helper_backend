@@ -75,6 +75,8 @@ class AuditLogger:
         model: str = "",
         error_code: str = "",
         session_id: str | None = None,
+        operation: str = "read",
+        actor_role: str = "",
     ) -> None:
         if not self._logger:
             return
@@ -94,5 +96,7 @@ class AuditLogger:
             "total_ms": round(total_ms, 2) if total_ms is not None else None,
             "model": model,
             "error_code": error_code,
+            "operation": operation,
+            "actor_role": actor_role,
         }
         self._logger.info(json.dumps(entry, ensure_ascii=False, default=str))

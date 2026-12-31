@@ -173,18 +173,36 @@ def _is_sensitive_by_default(name: str) -> bool:
 class SchemaManager:
     """Loads the admin config and introspects PostgreSQL on a schedule."""
 
-    def __init__(self, settings: Settings, database: Database) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        database: Database,
+        hidden_columns: dict[str, set[tuple[str, str]]] | None = None,
+    ) -> None:
         self.settings = settings
         self.database = database
         self.config = SchemaConfig()
         self._snapshots: dict[str, DatasetSnapshot] = {}
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
+        # Admin-managed per-dataset table -> hidden column restrictions,
+        # keyed {(dataset, table)} -> {column}. Loaded from the database on
+        # every refresh so a reconnected database re-applies its own rules.
+        self._hidden_columns: dict[str, set[tuple[str, str]]] = hidden_columns or {}
 
     # ------------------------------------------------------------------ loading
     def load_config(self) -> SchemaConfig:
+        """Load the optional schema.json overlay.
+
+        In dynamic mode (default) the overlay is best-effort: a missing or
+        invalid file must not prevent auto-discovery from the connected
+        data database. In static mode it is required, as before.
+        """
         path: Path = self.settings.schema_config_file
         if not path.exists():
+            if self.settings.dynamic_datasets:
+                self.config = SchemaConfig(datasets={})
+                return self.config
             raise SchemaUnavailableError(
                 f"Schema config file not found: {path}",
                 public_message="No schema configuration has been provided.",
@@ -193,31 +211,59 @@ class SchemaManager:
             raw = path.read_text(encoding="utf-8")
             config = SchemaConfig.model_validate_json(raw)
         except Exception as exc:  # noqa: BLE001 - surfaced as a config error
+            if self.settings.dynamic_datasets:
+                logger.warning(
+                    "Schema overlay %s is invalid; auto-discovery continues without it (%s)",
+                    path, exc,
+                )
+                self.config = SchemaConfig(datasets={})
+                return self.config
             raise SchemaUnavailableError(
                 f"Invalid schema config: {exc}",
                 public_message="The schema configuration is invalid.",
             ) from exc
-        if not config.datasets:
-            raise SchemaUnavailableError(
-                "Schema config has no datasets", public_message="No datasets are configured."
-            )
-        if config.default_dataset not in config.datasets:
+        if config.default_dataset not in config.datasets and config.datasets:
             config.default_dataset = next(iter(config.datasets))
         self.config = config
         return config
 
+    def _overlay_by_schema(self) -> dict[str, DatasetConfig]:
+        """Index schema.json datasets by their Postgres schema name."""
+        index: dict[str, DatasetConfig] = {}
+        for dataset in self.config.datasets.values():
+            index.setdefault(dataset.schema_name.lower(), dataset)
+        return index
+
+    def set_hidden_columns(self, mapping: dict[str, set[tuple[str, str]]]) -> None:
+        self._hidden_columns = mapping
+
     async def refresh_all(self) -> dict[str, DatasetSnapshot]:
         config = self.load_config()
+        # Re-read admin field restrictions from the APPLICATION database so
+        # they survive restarts and follow data-database reconnects. A
+        # failure to read them keeps the previously loaded set.
+        try:
+            rows = await self.database.list_hidden_columns()
+            refreshed: dict[str, set[tuple[str, str]]] = {}
+            for row in rows:
+                key = f"{row['dataset']}:{str(row['table_name']).lower()}"
+                refreshed.setdefault(key, set()).add(str(row["column_name"]).lower())
+            self._hidden_columns = refreshed
+        except Exception:  # noqa: BLE001 - keep last known restrictions
+            logger.exception("Could not load hidden-column restrictions")
         new_snapshots: dict[str, DatasetSnapshot] = {}
-        for dataset_id, dataset_config in config.datasets.items():
-            try:
-                snapshot = await self._introspect(dataset_id, dataset_config)
-            except Exception:
-                logger.exception("Failed to refresh schema for dataset %s", dataset_id)
-                if dataset_id in self._snapshots:
-                    new_snapshots[dataset_id] = self._snapshots[dataset_id]
-                continue
-            new_snapshots[dataset_id] = snapshot
+        if self.settings.dynamic_datasets:
+            await self._refresh_dynamic(new_snapshots)
+        else:
+            for dataset_id, dataset_config in config.datasets.items():
+                try:
+                    snapshot = await self._introspect(dataset_id, dataset_config)
+                except Exception:
+                    logger.exception("Failed to refresh schema for dataset %s", dataset_id)
+                    if dataset_id in self._snapshots:
+                        new_snapshots[dataset_id] = self._snapshots[dataset_id]
+                    continue
+                new_snapshots[dataset_id] = snapshot
         if not new_snapshots:
             raise SchemaUnavailableError(
                 "No dataset could be introspected",
@@ -225,7 +271,62 @@ class SchemaManager:
             )
         async with self._lock:
             self._snapshots = new_snapshots
+            if self.settings.dynamic_datasets:
+                self._sync_default_dataset()
         return new_snapshots
+
+    async def _refresh_dynamic(self, new_snapshots: dict[str, DatasetSnapshot]) -> None:
+        """Auto-discover one dataset per eligible schema in the data DB.
+
+        schema.json entries are reused purely as overlays (matched by
+        Postgres schema name): their description/labels/sensitivity enrich
+        the snapshot, and their id becomes the dataset id — so `smart_city`
+        keeps its nice name. Schemas with no overlay get a generated
+        DatasetConfig (id = schema name, humanized description).
+        """
+        listed = await self.database.list_schemas()
+        overlays = self._overlay_by_schema()
+        old = self._snapshots
+
+        for entry in listed:
+            schema_name = str(entry["schema_name"])
+            overlay = overlays.get(schema_name.lower())
+            if overlay is not None:
+                dataset_id = next(
+                    (
+                        ds_id
+                        for ds_id, ds in self.config.datasets.items()
+                        if ds is overlay
+                    ),
+                    schema_name,
+                )
+                dataset_config = overlay
+            else:
+                dataset_id = schema_name
+                dataset_config = DatasetConfig(
+                    description=f"Auto-discovered schema {schema_name} from the connected database.",
+                    schema=schema_name,
+                )
+                # DatasetConfig expects the alias on validation; construct
+                # via the field name directly for generated entries.
+                dataset_config.schema_name = schema_name
+            try:
+                snapshot = await self._introspect(dataset_id, dataset_config)
+            except Exception:
+                logger.exception(
+                    "Failed to introspect schema %s for dataset %s", schema_name, dataset_id
+                )
+                if dataset_id in old:
+                    new_snapshots[dataset_id] = old[dataset_id]
+                continue
+            new_snapshots[dataset_id] = snapshot
+
+    def _sync_default_dataset(self) -> None:
+        """Keep config.default_dataset pointing at a live snapshot."""
+        if self.config.default_dataset in self._snapshots:
+            return
+        if self._snapshots:
+            self.config.default_dataset = next(iter(self._snapshots))
 
     async def _introspect(self, dataset_id: str, config: DatasetConfig) -> DatasetSnapshot:
         rows = await self.database.introspect_schema(config.schema_name)
@@ -259,6 +360,9 @@ class SchemaManager:
             data_type = str(row["data_type"])
             sensitive = bool(column_config.sensitive) if column_config else False
             sensitive = sensitive or _is_sensitive_by_default(column_name)
+            hidden_key = f"{dataset_id}:{table_name.lower()}"
+            if column_name.lower() in self._hidden_columns.get(hidden_key, set()):
+                sensitive = True
             fmt = (
                 column_config.format
                 if column_config and column_config.format

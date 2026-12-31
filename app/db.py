@@ -12,9 +12,9 @@ from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row, tuple_row
-from psycopg_pool import AsyncConnectionPool
 
 from .config import Settings
+from .database import DatabaseManager
 from .errors import DatabaseUnavailableError, QueryExecutionError, QueryTimeoutError
 
 logger = logging.getLogger(__name__)
@@ -68,44 +68,30 @@ def serialize_value(value: Any) -> Any:
 
 
 class Database:
-    def __init__(self, settings: Settings) -> None:
+    """Read-only query execution and schema introspection.
+
+    Runs exclusively against the DATA database pool owned by
+    :class:`~app.database.DatabaseManager` (reconnectable from the admin UI);
+    this class only borrows it for reads. ``_type_map`` caches pg_type OIDs
+    for display typing.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        manager: DatabaseManager | None = None,
+    ) -> None:
         self.settings = settings
-        self._pool: AsyncConnectionPool | None = None
+        self.manager = manager
+        self._pool = None  # retained for backwards-compatible shape checks
         self._type_map: dict[int, str] = {}
 
-    # ---------------------------------------------------------------- lifecycle
-    async def connect(self) -> None:
-        self._pool = AsyncConnectionPool(
-            conninfo=self.settings.database_url,
-            min_size=self.settings.db_pool_min_size,
-            max_size=self.settings.db_pool_max_size,
-            open=False,
-            timeout=self.settings.db_connect_timeout_seconds,
-            kwargs={
-                "autocommit": True,
-                "connect_timeout": self.settings.db_connect_timeout_seconds,
-                "application_name": "nl2sql-service",
-            },
-            name="nl2sql-pool",
-        )
-        await self._pool.open(wait=False)
-        try:
-            await self._pool.wait(timeout=self.settings.db_connect_timeout_seconds)
-            await self._load_type_map()
-            logger.info("Database pool connected")
-        except Exception as exc:  # noqa: BLE001 - service starts degraded
-            logger.warning("Database not ready at startup: %s", exc)
-
-    async def close(self) -> None:
-        if self._pool:
-            await self._pool.close()
-            self._pool = None
-
+    # ------------------------------------------------------------------ pool
     @property
-    def pool(self) -> AsyncConnectionPool:
-        if self._pool is None:
+    def pool(self):
+        if self.manager is None:
             raise DatabaseUnavailableError("Connection pool is not initialised")
-        return self._pool
+        return self.manager.pool
 
     async def _load_type_map(self) -> None:
         async with self.pool.connection() as conn:
@@ -139,6 +125,45 @@ class Database:
             return False, f"PostgreSQL connection failed: {exc.__class__.__name__}", elapsed
 
     # ------------------------------------------------------------- introspection
+    async def list_hidden_columns(self) -> list[dict[str, Any]]:
+        """Admin field restrictions, read from the application database."""
+        if self.manager is None:
+            return []
+        return await self.manager.app_database.list_hidden_columns(
+            data_holder=self.manager.data_database.holder
+        )
+
+    async def list_schemas(self) -> list[dict[str, Any]]:
+        """All user schemas in the connected data database with table counts.
+
+        System catalogs (pg_*), information_schema and the Querywise
+        bookkeeping schema are excluded — they must never become NL datasets.
+        """
+        query = """
+            SELECT n.nspname AS schema_name,
+                   count(c.oid) FILTER (WHERE c.relkind IN ('r', 'p')) AS table_count
+            FROM pg_catalog.pg_namespace n
+            LEFT JOIN pg_catalog.pg_class c
+              ON c.relnamespace = n.oid
+            WHERE n.nspname NOT LIKE 'pg\\_%'
+              AND n.nspname <> 'information_schema'
+              AND n.nspname <> 'ttq_app'
+            GROUP BY n.nspname
+            HAVING count(c.oid) FILTER (WHERE c.relkind IN ('r', 'p')) > 0
+            ORDER BY n.nspname
+        """
+        try:
+            async with self.pool.connection() as conn:
+                async with conn.cursor(row_factory=dict_row) as cursor:
+                    await cursor.execute(query)
+                    return list(await cursor.fetchall())
+        except psycopg.OperationalError as exc:
+            raise DatabaseUnavailableError(f"Schema listing failed: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise QueryExecutionError(
+                f"Schema listing failed: {exc}", public_message="The schemas could not be read."
+            ) from exc
+
     async def introspect_schema(self, schema_name: str) -> list[dict[str, Any]]:
         query = """
             SELECT
@@ -169,7 +194,7 @@ class Database:
                 JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
                 JOIN pg_catalog.pg_attribute fa
                   ON fa.attrelid = con.confrelid
-                 AND fa.attnum = con.confkey[array_position(con.conkey, a.attnum)]
+                  AND fa.attnum = con.confkey[array_position(con.conkey, a.attnum)]
                 WHERE con.conrelid = c.oid
                   AND con.contype = 'f'
                   AND a.attnum = ANY (con.conkey)

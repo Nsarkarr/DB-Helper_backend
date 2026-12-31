@@ -44,6 +44,7 @@ class SqlGenerator:
         history: list[str] | None = None,
         feedback: str | None = None,
         previous_sql: str | None = None,
+        allow_writes: bool = False,
     ) -> GeneratedSql:
         schema_text, selected_tables = self.schema_manager.prompt_schema(snapshot, question)
         system_prompt = build_sql_system_prompt(
@@ -51,6 +52,7 @@ class SqlGenerator:
             schema_name=snapshot.schema_name,
             schema_text=schema_text,
             dataset_description=snapshot.description,
+            allow_writes=allow_writes,
         )
         user_prompt = build_sql_user_prompt(question, history)
         if feedback:
@@ -103,9 +105,9 @@ class SqlGenerator:
         try:
             parsed = extract_json_object(text)
         except LLMGenerationError:
-            # Some small models ignore JSON mode. Accept a bare SELECT/WITH as a fallback.
+            # Some small models ignore JSON mode. Accept a bare statement as a fallback.
             sql = clean_sql(text)
-            if sql.upper().startswith(("SELECT", "WITH")):
+            if sql.upper().startswith(("SELECT", "WITH", "INSERT", "UPDATE", "DELETE")):
                 return GeneratedSql(sql=sql, explanation="Generated from plain-text output")
             raise
 
@@ -157,10 +159,13 @@ class SqlGenerator:
         error_message: str,
         snapshot: DatasetSnapshot,
         history: list[str] | None = None,
+        allow_writes: bool = False,
     ) -> GeneratedSql:
         feedback = (
             "The SQL was rejected by PostgreSQL with this error: "
-            f"{error_message[:500]}. Produce a corrected SELECT query. "
+            f"{error_message[:500]}. Produce a corrected query. "
             "Use only allowlisted tables and columns."
         )
-        return await self.generate(question, snapshot, history=history, feedback=feedback)
+        return await self.generate(
+            question, snapshot, history=history, feedback=feedback, allow_writes=allow_writes
+        )

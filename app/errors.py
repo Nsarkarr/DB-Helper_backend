@@ -37,7 +37,27 @@ class ServiceError(Exception):
 class AuthenticationError(ServiceError):
     http_status = 401
     code = "unauthorized"
-    public_message = "A valid API key is required."
+    public_message = "A valid login session or API key is required."
+
+
+class ForbiddenError(ServiceError):
+    http_status = 403
+    code = "forbidden"
+    public_message = "Administrator privileges are required for this action."
+
+
+class ConflictError(ServiceError):
+    http_status = 409
+    code = "conflict"
+    public_message = "The request conflicts with the current state."
+    retryable = False
+
+
+class AdminConfigError(ServiceError):
+    http_status = 400
+    code = "admin_config_failed"
+    public_message = "The configuration change could not be applied."
+    retryable = False
 
 
 class InvalidQuestionError(ServiceError):
